@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { concepts, ServiceIndex } from "../src/lib/service-search.ts";
 import type { ServiceItem } from "../src/schema.ts";
 
@@ -65,5 +65,16 @@ describe("service search: ranking basics", () => {
     expect(concepts("passport fee").length).toBe(2);
     expect(concepts("fee fees").length).toBe(1);
     expect(concepts("shanakhti card").length).toBe(1);
+  });
+});
+
+describe("service search: ranking work", () => {
+  it("computes each concept only once even with many candidates", () => {
+    const entries = Array.from({ length: 100 }, (_, i) =>
+      item(`Passport fee ${i}`, "fee", `https://dgip.gov.pk/passport/fee-${i}`));
+    const index = new ServiceIndex(entries);
+    const match = vi.spyOn(index as unknown as { match: (c: unknown) => Map<number, number> }, "match");
+    expect(index.search("passport fee", 100)).toHaveLength(100);
+    expect(match).toHaveBeenCalledTimes(2);
   });
 });
