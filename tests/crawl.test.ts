@@ -18,7 +18,7 @@ import {
   tidyPdfTitle,
   USER_AGENT,
 } from "../scripts/crawl-lib.ts";
-import { crawlSite } from "../scripts/crawl.ts";
+import { allowedCrawlUrl, crawlSite, isPublicAddress, siteFetcher } from "../scripts/crawl.ts";
 import type { OfficialSite } from "../src/schema.ts";
 
 describe("robots.txt", () => {
@@ -169,7 +169,7 @@ describe("crawler politeness, end to end against a local server", () => {
 
   it("reads robots.txt first, skips disallowed and off-site links, identifies itself and waits a second between requests", async () => {
     const site = { id: "local", name: "Local", url: base, level: "federal", category: "government", body_id: "fed-x", status: "verified", checked: "2026-10-21" } as OfficialSite;
-    const r = await crawlSite(site, new HostLimiter(), { maxRequests: 10, maxDepth: 2, maxDocs: 5, maxItems: 10, siteTimeoutMs: 60_000, seeds: [], now: () => new Date() });
+    const r = await crawlSite(site, new HostLimiter(), { maxRequests: 10, maxDepth: 2, maxDocs: 5, maxItems: 10, siteTimeoutMs: 60_000, seeds: [], now: () => new Date(), allowLoopbackForTests: true });
     expect(r.outcome).toBe("crawled");
     expect(log[0].path).toBe("/robots.txt");
     expect(log.map((l) => l.path)).not.toContain("/private/list");
@@ -219,5 +219,31 @@ describe("dedupeKey", () => {
     expect(dedupeKey("https://x.gos.pk/Demo_Registries/RegisterCNIC.aspx")).toBe(dedupeKey("https://x.gos.pk/demo_Registries/RegisterCNIC.aspx"));
     expect(dedupeKey("https://x.gov.pk/Forms/A.pdf")).not.toBe(dedupeKey("https://x.gov.pk/forms/a.pdf"));
     expect(dedupeKey("https://X.gov.pk/a#top")).toBe(dedupeKey("https://x.gov.pk/a"));
+  });
+});
+
+describe("crawler network boundary", () => {
+  it("rejects private, reserved and mapped addresses", () => {
+    for (const ip of ["127.0.0.1", "10.0.0.1", "169.254.169.254", "172.16.0.1", "192.168.0.1", "100.64.0.1", "0.0.0.0", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "2001:db8::1", "2002:7f00:1::"]) {
+      expect(isPublicAddress(ip), ip).toBe(false);
+    }
+    expect(isPublicAddress("8.8.8.8")).toBe(true);
+    expect(isPublicAddress("2606:4700:4700::1111")).toBe(true);
+  });
+
+  it("rejects unsafe URLs and restricts the local test exception", () => {
+    for (const url of ["http://127.0.0.1/", "http://2130706433/", "http://[::1]/", "https://foo.local/", "https://localhost/", "https://user:pass@example.gov.pk/", "https://example.gov.pk:8443/", "ftp://example.gov.pk/"]) {
+      expect(allowedCrawlUrl(new URL(url)), url).toBe(false);
+    }
+    expect(allowedCrawlUrl(new URL("https://example.gov.pk/"))).toBe(true);
+    expect(allowedCrawlUrl(new URL("http://127.0.0.1:1234/"), true)).toBe(true);
+    expect(allowedCrawlUrl(new URL("http://192.168.0.1/"), true)).toBe(false);
+  });
+
+  it("blocks loopback by default before opening a socket", async () => {
+    const home = "http://127.0.0.1:1234/";
+    const fetcher = siteFetcher(new HostLimiter(), home, false, () => 1000, () => undefined);
+    const response = await fetcher.get(home, "robots");
+    expect(response.error).toBe("blocked unsafe network destination");
   });
 });
