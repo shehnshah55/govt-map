@@ -145,13 +145,15 @@ export class ServiceIndex {
         scores.set(doc, { score: cur.score + s, matched: cur.matched + 1 });
       }
     }
+    // Ranking matches depend only on the query, not on the candidate document.
+    const rankingMatches = ranking.map((c) => ({ kind: c.kind, matches: this.match(c) }));
     const hits: ServiceHit[] = [];
     for (const [doc, { score, matched }] of scores) {
       if (matched < needed) continue;
       const item = this.items[doc];
       let s = score * (matched / required.length) ** 2;
       // "passport fee": a fee table about passports beats a passport page that only mentions fees
-      for (const c of ranking) s += (this.match(c).get(doc) ?? 0) * 0.5 + (item.kind === c.kind ? 2 : 0);
+      for (const c of rankingMatches) s += (c.matches.get(doc) ?? 0) * 0.5 + (item.kind === c.kind ? 2 : 0);
       hits.push({ item, score: s + (item.type === "html" ? 0.05 : 0) });
     }
     hits.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title));

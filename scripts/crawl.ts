@@ -18,6 +18,8 @@
  * outside Pakistan) never deletes what an earlier run found.
  */
 import { createHash } from "node:crypto";
+import { lookup } from "node:dns";
+import { BlockList, isIP, type LookupFunction } from "node:net";
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -74,9 +76,54 @@ export interface Fetched {
   archivedAt?: Date;
 }
 
-function rawGet(url: string, opts: { insecure: boolean; maxBytes: number; timeoutMs: number; accept: string }): Promise<Fetched & { location?: string }> {
+// Deny special-use networks; the crawler must never connect to internal services.
+const nonPublicV4 = new BlockList();
+for (const [address, prefix] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+  ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15],
+  ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
+] as const) nonPublicV4.addSubnet(address, prefix, "ipv4");
+const globalV6 = new BlockList();
+globalV6.addSubnet("2000::", 3, "ipv6");
+const nonPublicV6 = new BlockList();
+for (const [address, prefix] of [["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20]] as const)
+  nonPublicV6.addSubnet(address, prefix, "ipv6");
+
+export function isPublicAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) return !nonPublicV4.check(address, "ipv4");
+  if (family === 6) return globalV6.check(address, "ipv6") && !nonPublicV6.check(address, "ipv6");
+  return false;
+}
+
+export function allowedCrawlUrl(url: URL, allowLoopbackForTests = false): boolean {
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return false;
+  // Only the in-process integration test can opt into its exact loopback fixture.
+  if (allowLoopbackForTests && url.hostname === "127.0.0.1" && url.protocol === "http:") return true;
+  if (url.port || isIP(url.hostname.replace(/^\\[|\\]$/g, ""))) return false;
+  const host = url.hostname.toLowerCase().replace(/\\.$/, "");
+  return host.includes(".") && ![".localhost", ".local", ".internal", ".home.arpa", ".onion"].some((suffix) => host.endsWith(suffix));
+}
+
+// Resolve at connection time and return only checked addresses to the socket.
+// Reject mixed public/private answers rather than allowing a fallback to a private address.
+const publicLookup: LookupFunction = (hostname, options, callback) => {
+  lookup(hostname, { ...options, all: true }, (error, addresses) => {
+    if (error) return callback(error, "", 0);
+    if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
+      return callback(Object.assign(new Error("Blocked non-public DNS address"), { code: "EACCES" }), "", 0);
+    }
+    if (options.all) callback(null, addresses);
+    else callback(null, addresses[0].address, addresses[0].family);
+  });
+};
+
+function rawGet(url: string, opts: { insecure: boolean; maxBytes: number; timeoutMs: number; accept: string; allowLoopbackForTests?: boolean }): Promise<Fetched & { location?: string }> {
   return new Promise((resolve) => {
     const u = new URL(url);
+    if (!allowedCrawlUrl(u, opts.allowLoopbackForTests)) return resolve({ status: 0, url, contentType: "", error: "blocked unsafe network destination" });
+    const localFixture = opts.allowLoopbackForTests && u.hostname === "127.0.0.1";
     const mod = u.protocol === "http:" ? http : https;
     let done = false;
     const finish = (r: Fetched & { location?: string }) => {
@@ -91,6 +138,7 @@ function rawGet(url: string, opts: { insecure: boolean; maxBytes: number; timeou
         method: "GET",
         headers: { "User-Agent": USER_AGENT, Accept: opts.accept, "Accept-Encoding": "gzip, deflate, br", "Accept-Language": "en, ur;q=0.8" },
         rejectUnauthorized: !opts.insecure,
+        lookup: localFixture ? undefined : publicLookup,
       },
       (res) => {
         const status = res.statusCode ?? 0;
@@ -134,7 +182,7 @@ export interface SiteFetcher {
 }
 
 /** A fetcher for one site: rate-limited, robots-checked, same-host redirects only, https preferred. */
-export function siteFetcher(limiter: HostLimiter, home: string, insecure: boolean, delay: () => number, robots: () => Robots | undefined): SiteFetcher {
+export function siteFetcher(limiter: HostLimiter, home: string, insecure: boolean, delay: () => number, robots: () => Robots | undefined, allowLoopbackForTests = false): SiteFetcher {
   const self: SiteFetcher = {
     requests: 0,
     async get(url, kind) {
@@ -148,7 +196,7 @@ export function siteFetcher(limiter: HostLimiter, home: string, insecure: boolea
         self.requests++;
         const maxBytes = kind === "pdf" ? 15e6 : kind === "doc" ? 10e6 : kind === "sitemap" ? 8e6 : kind === "robots" ? 5e5 : 3e6;
         const accept = kind === "pdf" ? "application/pdf,*/*;q=0.5" : kind === "sitemap" ? "application/xml,text/xml,*/*;q=0.5" : kind === "robots" ? "text/plain,*/*;q=0.5" : "text/html,application/xhtml+xml,*/*;q=0.5";
-        const res = await rawGet(current, { insecure, maxBytes, timeoutMs: kind === "pdf" || kind === "doc" ? 60_000 : 30_000, accept });
+        const res = await rawGet(current, { insecure, maxBytes, allowLoopbackForTests, timeoutMs: kind === "pdf" || kind === "doc" ? 60_000 : 30_000, accept });
         if (!res.location) return { ...res, url: current };
         current = res.location;
       }
@@ -302,6 +350,8 @@ export interface CrawlOptions {
   now: () => Date;
   /** Read the site from web archive snapshots instead of the live host. */
   viaArchive?: boolean;
+  /** Local fixture only; never set by the CLI or site registry. */
+  allowLoopbackForTests?: boolean;
 }
 
 const sha = (alg: "sha1" | "sha256", data: string | Buffer) => createHash(alg).update(data).digest("hex");
@@ -323,7 +373,7 @@ export async function crawlSite(site: OfficialSite, limiter: HostLimiter, opts: 
   const deadline = Date.now() + opts.siteTimeoutMs;
   let robots: Robots | undefined;
   let delayMs = 1000;
-  const f = opts.viaArchive ? archiveFetcher(limiter, home, () => robots) : siteFetcher(limiter, home, site.status === "cert_issue", () => delayMs, () => robots);
+  const f = opts.viaArchive ? archiveFetcher(limiter, home, () => robots) : siteFetcher(limiter, home, site.status === "cert_issue", () => delayMs, () => robots, opts.allowLoopbackForTests);
 
   // robots.txt first, from the homepage's origin
   const origin = new URL(home).origin;

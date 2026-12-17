@@ -149,6 +149,10 @@ function getServiceIndex(ctx: Ctx): Promise<ServiceIndex> {
       const site = names.get(it.site_id);
       return [org?.name, org?.short_name, org?.name_ur, site?.name, site?.name_ur, ...(site?.services ?? [])].filter(Boolean).join(" ");
     });
+  }).catch((error: unknown) => {
+    // A failed load must not poison subsequent searches for the entire session.
+    serviceIndex = undefined;
+    throw error;
   });
   return serviceIndex;
 }
